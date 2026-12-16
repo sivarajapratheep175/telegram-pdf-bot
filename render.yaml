@@ -1,0 +1,9 @@
+services:
+  - type: worker
+    name: telegram-pdf-bot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python pdf_bot.py
+    envVars:
+      - key: PDF_BOT_TOKEN
+        sync: false
