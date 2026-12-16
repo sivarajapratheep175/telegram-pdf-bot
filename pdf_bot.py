@@ -2,6 +2,7 @@
 import logging
 import os
 from io import BytesIO
+from time import time
 
 import img2pdf
 from dotenv import load_dotenv
@@ -17,16 +18,22 @@ logging.getLogger("httpx").setLevel(logging.WARNING)  # keeps the token out of l
 
 MAX_IMAGES = 30
 MAX_FILE_BYTES = 20 * 1024 * 1024
+IMAGE_RETENTION_SECONDS = 7 * 24 * 60 * 60
+IMAGE_CLEANUP_INTERVAL_SECONDS = 5 * 60
 TEXTS = {
     "en": {
-        "welcome": "Send me one or more images and I will make a PDF.",
+        "welcome": (
+            "Send me one or more images and I will make a PDF.\n"
+            "Your pending images are automatically deleted 7 days after upload."
+        ),
         "help": (
             "Commands:\n"
             "/start - choose a language\n"
             "/help - show this help\n"
             "/status - show image count\n"
             "/pdf - create and send the PDF\n"
-            "/clear - remove all pending images"
+            "/clear - remove all pending images\n\n"
+            "Pending images are automatically deleted 7 days after upload."
         ),
         "added": "Added image {n}.",
         "make": "Make PDF",
@@ -42,14 +49,18 @@ TEXTS = {
         "unsupported": "Send a photo or an image document.",
     },
     "ta": {
-        "welcome": "படங்களை அனுப்புங்கள், PDF ஆக்கித் தருகிறேன்.",
+        "welcome": (
+            "படங்களை அனுப்புங்கள், PDF ஆக்கித் தருகிறேன்.\n"
+            "நீங்கள் அனுப்பிய படங்கள் 7 நாட்களுக்குப் பிறகு தானாகவே நீக்கப்படும்."
+        ),
         "help": (
             "கட்டளைகள்:\n"
             "/start - மொழியைத் தேர்வு செய்யவும்\n"
             "/help - உதவியைக் காட்டவும்\n"
             "/status - பட எண்ணிக்கையைப் பார்க்கவும்\n"
             "/pdf - PDF உருவாக்கி அனுப்பவும்\n"
-            "/clear - சேர்த்த படங்கள் அனைத்தையும் அழிக்கவும்"
+            "/clear - சேர்த்த படங்கள் அனைத்தையும் அழிக்கவும்\n\n"
+            "நீங்கள் அனுப்பிய படங்கள் 7 நாட்களுக்குப் பிறகு தானாகவே நீக்கப்படும்."
         ),
         "added": "{n}வது படம் சேர்க்கப்பட்டது.",
         "make": "PDF உருவாக்கு",
@@ -66,11 +77,35 @@ TEXTS = {
     },
 }
 # Images stay in memory only. A bot restart or process exit clears pending images.
-PENDING: dict[int, list[bytes]] = {}
+PENDING: dict[int, list[tuple[float, bytes]]] = {}
 
 
 def t(context, key, **kw):
     return TEXTS[context.user_data.get("lang", "en")][key].format(**kw)
+
+
+def pending_images(user_id: int, now: float | None = None) -> list[tuple[float, bytes]]:
+    cutoff = (time() if now is None else now) - IMAGE_RETENTION_SECONDS
+    active = [
+        item for item in PENDING.get(user_id, [])
+        if item[0] > cutoff
+    ]
+    if active:
+        PENDING[user_id] = active
+    else:
+        PENDING.pop(user_id, None)
+    return active
+
+
+async def cleanup_expired_images(context: ContextTypes.DEFAULT_TYPE):
+    now = time()
+    expired_count = 0
+    for user_id in list(PENDING):
+        before = len(PENDING[user_id])
+        active = pending_images(user_id, now)
+        expired_count += before - len(active)
+    if expired_count:
+        logging.info("Removed %d expired pending image(s)", expired_count)
 
 
 def to_jpeg(data: bytes) -> bytes:
@@ -98,14 +133,14 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    count = len(PENDING.get(update.effective_user.id, []))
+    count = len(pending_images(update.effective_user.id))
     await update.message.reply_text(t(context, "status", n=count, limit=MAX_IMAGES))
 
 
 async def add_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     user_id = update.effective_user.id
-    images = PENDING.setdefault(user_id, [])
+    images = pending_images(user_id)
     if len(images) >= MAX_IMAGES:
         await msg.reply_text(t(context, "full", n=MAX_IMAGES))
         return
@@ -124,7 +159,8 @@ async def add_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if len(downloaded) > MAX_FILE_BYTES:
             await msg.reply_text(t(context, "large"))
             return
-        images.append(to_jpeg(downloaded))
+        images.append((time(), to_jpeg(downloaded)))
+        PENDING[user_id] = images
     except (OSError, ValueError):
         logging.exception("Could not add image")
         await msg.reply_text(t(context, "bad"))
@@ -157,9 +193,10 @@ async def delete_status(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
 
 async def make_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    images = PENDING.get(user_id)
+    images = [data for _, data in pending_images(user_id)]
     if not images:
         await update.effective_message.reply_text(t(context, "empty"))
+        await delete_status(context, update.effective_chat.id)
         return
     try:
         pdf = img2pdf.convert(images)
@@ -213,6 +250,17 @@ def main():
         .token(token)
         .persistence(PicklePersistence("pdf_bot.pkl"))
         .build()
+    )
+    if app.job_queue is None:
+        raise RuntimeError(
+            'JobQueue is unavailable. Install dependencies with '
+            '`pip install "python-telegram-bot[job-queue]>=22,<23"`.'
+        )
+    app.job_queue.run_repeating(
+        cleanup_expired_images,
+        interval=IMAGE_CLEANUP_INTERVAL_SECONDS,
+        first=IMAGE_CLEANUP_INTERVAL_SECONDS,
+        name="expire-pending-images",
     )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("lang", start))

@@ -30,4 +30,4 @@ This bot uses Telegram long polling and does not serve HTTP requests. Deploy it 
 - `/pdf` - create the PDF
 - `/clear` - clear pending images
 
-The maximum is 30 images per PDF and 20 MB per image. Pending images are kept only in memory and are cleared when the bot restarts.
+The maximum is 30 images per PDF and 20 MB per image. Pending images are kept only in memory and automatically deleted seven days after each upload. They are also cleared if the bot restarts. `/clear` removes them immediately. This applies to the bot's pending copies; PDFs already delivered to Telegram chats remain subject to Telegram's chat retention and deletion controls.
