@@ -1,0 +1,231 @@
+"""Telegram bot that combines images into one PDF."""
+import logging
+import os
+from io import BytesIO
+
+import img2pdf
+from dotenv import load_dotenv
+from PIL import Image, ImageOps
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import TelegramError
+from telegram.ext import (ApplicationBuilder, CallbackQueryHandler, CommandHandler,
+                          ContextTypes, MessageHandler, PicklePersistence, filters)
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # keeps the token out of logs
+
+MAX_IMAGES = 30
+MAX_FILE_BYTES = 20 * 1024 * 1024
+TEXTS = {
+    "en": {
+        "welcome": "Send me one or more images and I will make a PDF.",
+        "help": (
+            "Commands:\n"
+            "/start - choose a language\n"
+            "/help - show this help\n"
+            "/status - show image count\n"
+            "/pdf - create and send the PDF\n"
+            "/clear - remove all pending images"
+        ),
+        "added": "Added image {n}.",
+        "make": "Make PDF",
+        "clear": "Clear",
+        "cleared": "All pending images were cleared.",
+        "empty": "Send one or more images first.",
+        "full": "The limit is {n} images. Create the PDF now.",
+        "bad": "I could not read that image.",
+        "large": "That image is larger than 20 MB.",
+        "failed": "I could not create the PDF. Please try again.",
+        "done": "Your PDF is ready.",
+        "status": "{n} of {limit} images are pending.",
+        "unsupported": "Send a photo or an image document.",
+    },
+    "ta": {
+        "welcome": "படங்களை அனுப்புங்கள், PDF ஆக்கித் தருகிறேன்.",
+        "help": (
+            "கட்டளைகள்:\n"
+            "/start - மொழியைத் தேர்வு செய்யவும்\n"
+            "/help - உதவியைக் காட்டவும்\n"
+            "/status - பட எண்ணிக்கையைப் பார்க்கவும்\n"
+            "/pdf - PDF உருவாக்கி அனுப்பவும்\n"
+            "/clear - சேர்த்த படங்கள் அனைத்தையும் அழிக்கவும்"
+        ),
+        "added": "{n}வது படம் சேர்க்கப்பட்டது.",
+        "make": "PDF உருவாக்கு",
+        "clear": "அழி",
+        "cleared": "சேர்த்த படங்கள் அனைத்தும் அழிக்கப்பட்டது.",
+        "empty": "முதலில் ஒன்று அல்லது அதிக படங்களை அனுப்புங்கள்.",
+        "full": "அதிகபட்சம் {n} படங்கள். இப்போது PDF உருவாக்குங்கள்.",
+        "bad": "அந்தப் படத்தைப் படிக்க முடியவில்லை.",
+        "large": "அந்தப் படம் 20 MB-க்கு அதிகமாக உள்ளது.",
+        "failed": "PDF உருவாக்க முடியவில்லை. மீண்டும் முயற்சிக்கவும்.",
+        "done": "உங்கள் PDF தயார்.",
+        "status": "{limit} படங்களில் {n} படங்கள் தயாராக உள்ளன.",
+        "unsupported": "புகைப்படம் அல்லது படக் கோப்பை அனுப்புங்கள்.",
+    },
+}
+# Images stay in memory only. A bot restart or process exit clears pending images.
+PENDING: dict[int, list[bytes]] = {}
+
+
+def t(context, key, **kw):
+    return TEXTS[context.user_data.get("lang", "en")][key].format(**kw)
+
+
+def to_jpeg(data: bytes) -> bytes:
+    """Fix rotation and transparency so img2pdf accepts the image."""
+    with Image.open(BytesIO(data)) as source:
+        source.load()
+        img = ImageOps.exif_transpose(source).convert("RGBA")
+    page = Image.new("RGB", img.size, "white")
+    page.paste(img, mask=img.getchannel("A"))
+    out = BytesIO()
+    page.save(out, "JPEG", quality=90, optimize=True)
+    return out.getvalue()
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("தமிழ்", callback_data="lang:ta"),
+        InlineKeyboardButton("English", callback_data="lang:en"),
+    ]])
+    await update.message.reply_text("மொழி / Language:", reply_markup=keyboard)
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(t(context, "help"))
+
+
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    count = len(PENDING.get(update.effective_user.id, []))
+    await update.message.reply_text(t(context, "status", n=count, limit=MAX_IMAGES))
+
+
+async def add_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    user_id = update.effective_user.id
+    images = PENDING.setdefault(user_id, [])
+    if len(images) >= MAX_IMAGES:
+        await msg.reply_text(t(context, "full", n=MAX_IMAGES))
+        return
+
+    source = msg.photo[-1] if msg.photo else msg.document
+    if source is None:
+        await msg.reply_text(t(context, "unsupported"))
+        return
+    if getattr(source, "file_size", 0) and source.file_size > MAX_FILE_BYTES:
+        await msg.reply_text(t(context, "large"))
+        return
+
+    try:
+        file = await source.get_file()
+        downloaded = bytes(await file.download_as_bytearray())
+        if len(downloaded) > MAX_FILE_BYTES:
+            await msg.reply_text(t(context, "large"))
+            return
+        images.append(to_jpeg(downloaded))
+    except (OSError, ValueError):
+        logging.exception("Could not add image")
+        await msg.reply_text(t(context, "bad"))
+        return
+
+    await delete_status(context, msg.chat_id)
+    sent = await msg.reply_text(
+        t(context, "added", n=len(images)),
+        reply_markup=keyboard_for(context),
+    )
+    context.user_data["status"] = sent.message_id
+
+
+def keyboard_for(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(t(context, "make"), callback_data="pdf:make"),
+        InlineKeyboardButton(t(context, "clear"), callback_data="pdf:clear"),
+    ]])
+    return keyboard
+
+
+async def delete_status(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+    old = context.user_data.pop("status", None)
+    if old:
+        try:
+            await context.bot.delete_message(chat_id, old)
+        except TelegramError:
+            pass
+
+
+async def make_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    images = PENDING.get(user_id)
+    if not images:
+        await update.effective_message.reply_text(t(context, "empty"))
+        return
+    try:
+        pdf = img2pdf.convert(images)
+    except (OSError, ValueError, img2pdf.ImageOpenError):
+        logging.exception("Could not create PDF")
+        await update.effective_message.reply_text(t(context, "failed"))
+        return
+
+    await update.effective_message.reply_document(
+        document=BytesIO(pdf),
+        filename="images.pdf",
+        caption=t(context, "done"),
+    )
+    PENDING.pop(user_id, None)
+    await delete_status(context, update.effective_chat.id)
+
+
+async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    PENDING.pop(update.effective_user.id, None)
+    await update.effective_message.reply_text(t(context, "cleared"))
+    await delete_status(context, update.effective_chat.id)
+
+
+async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    group, value = query.data.split(":", 1)
+    if group == "lang":
+        context.user_data["lang"] = value
+        await query.edit_message_text(t(context, "welcome"))
+    elif value == "make":
+        await make_pdf(update, context)
+    else:
+        await clear(update, context)
+
+
+async def unknown_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(t(context, "unsupported"))
+
+
+async def application_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logging.exception("Unhandled bot update", exc_info=context.error)
+
+
+def main():
+    token = os.getenv("PDF_BOT_TOKEN")
+    if not token:
+        raise SystemExit("PDF_BOT_TOKEN is missing in the .env file")
+    app = (
+        ApplicationBuilder()
+        .token(token)
+        .persistence(PicklePersistence("pdf_bot.pkl"))
+        .build()
+    )
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("lang", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("pdf", make_pdf))
+    app.add_handler(CommandHandler("clear", clear))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, add_image))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_message))
+    app.add_handler(CallbackQueryHandler(buttons))
+    app.add_error_handler(application_error)
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
