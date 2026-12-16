@@ -3,9 +3,12 @@ import asyncio
 import logging
 import os
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import wraps
 from io import BytesIO
 from time import time
+from typing import AsyncGenerator, Awaitable, Callable
 
 import img2pdf
 from dotenv import load_dotenv
@@ -52,6 +55,8 @@ TEXTS = {
         "back": "⬅️ Back",
         "cancel": "✖️ Cancel",
         "done_button": "Done",
+        "create_pdf": "Create PDF",
+        "remove_last": "Remove last",
         "merge_button": "Merge PDFs",
         "one_pdf": "One PDF",
         "separate_pdfs": "Separate PDFs",
@@ -60,10 +65,10 @@ TEXTS = {
         "choose_range": "Choose page range",
         "split_button": "Split",
         "resume": "Resume",
-        "image_prompt": "Send images, then tap Done. You can send up to {limit}.",
+        "image_prompt": "Send images, then tap Create PDF. Limit: {limit}.",
         "image_count": "{n} image(s) received. Send more or tap Done.",
         "image_empty": "No images received yet. Send at least one image, then tap Done.",
-        "image_limit": "The limit is {limit} images per task. Tap Done to continue.",
+        "image_limit": "Limit reached: {limit} images. Remove one or create the PDF.",
         "image_output_prompt": "Create one PDF or a separate PDF for each image?",
         "image_name_prompt": "Send a name for the PDF, or tap Skip to use the default name.",
         "separate_name_prompt": "Send a base name for the PDFs, or tap Skip.",
@@ -92,7 +97,7 @@ TEXTS = {
         "wrong_file": "This step needs {kind}. Send the requested file or use Back/Cancel.",
         "size_file": "That file is over the 20 MB download limit. Choose a smaller file.",
         "size_session": "This task has reached its 100 MB total file limit. Cancel or use smaller files.",
-        "merge_limit": "You can merge up to {limit} PDFs in one task.",
+        "merge_limit": "You already have {limit} PDFs. Merge now or cancel and start again.",
         "size_output": (
             "{name} is over Telegram's 50 MB send limit. Use fewer/smaller inputs "
             "and try again."
@@ -138,6 +143,8 @@ TEXTS = {
         "back": "⬅️ பின்",
         "cancel": "✖️ ரத்து",
         "done_button": "முடிந்தது",
+        "create_pdf": "PDF உருவாக்கு",
+        "remove_last": "கடைசி படத்தை நீக்கு",
         "merge_button": "PDF-களை இணை",
         "one_pdf": "ஒரு PDF",
         "separate_pdfs": "தனி PDF-கள்",
@@ -146,10 +153,10 @@ TEXTS = {
         "choose_range": "பக்க வரம்பைத் தேர்வு",
         "split_button": "பிரி",
         "resume": "தொடரவும்",
-        "image_prompt": "படங்களை அனுப்பி, பிறகு முடிந்தது என்பதைத் தட்டவும். அதிகபட்சம் {limit} படங்கள்.",
+        "image_prompt": "படங்களை அனுப்பி, PDF உருவாக்கு என்பதைத் தட்டவும். வரம்பு: {limit}.",
         "image_count": "{n} படம்(கள்) பெறப்பட்டன. மேலும் அனுப்பவும் அல்லது முடிந்தது என்பதைத் தட்டவும்.",
         "image_empty": "இன்னும் படம் வரவில்லை. குறைந்தது ஒரு படத்தை அனுப்புங்கள்.",
-        "image_limit": "ஒரு பணியில் அதிகபட்சம் {limit} படங்கள். தொடர முடிந்தது என்பதைத் தட்டவும்.",
+        "image_limit": "பட வரம்பு {limit} எட்டியது. ஒன்றை நீக்கவும் அல்லது PDF உருவாக்கவும்.",
         "image_output_prompt": "ஒரு PDF வேண்டுமா அல்லது ஒவ்வொரு படத்திற்கும் தனி PDF வேண்டுமா?",
         "image_name_prompt": "PDF-க்கு பெயரை அனுப்பவும் அல்லது இயல்புப் பெயருக்கு தவிர் என்பதைத் தட்டவும்.",
         "separate_name_prompt": "PDF-களுக்கான அடிப்படைப் பெயரை அனுப்பவும் அல்லது தவிர் என்பதைத் தட்டவும்.",
@@ -172,7 +179,7 @@ TEXTS = {
         "wrong_file": "இந்த படிக்கு {kind} தேவை. சரியான கோப்பை அனுப்பவும் அல்லது பின்/ரத்து என்பதைத் தேர்ந்தெடுக்கவும்.",
         "size_file": "இந்தக் கோப்பு 20 MB பதிவிறக்க வரம்பை மீறுகிறது. சிறிய கோப்பைத் தேர்ந்தெடுக்கவும்.",
         "size_session": "இந்தப் பணியின் மொத்த கோப்பு வரம்பான 100 MB எட்டப்பட்டது. ரத்து செய்து சிறிய கோப்புகளைப் பயன்படுத்தவும்.",
-        "merge_limit": "ஒரு பணியில் அதிகபட்சம் {limit} PDF-களை இணைக்கலாம்.",
+        "merge_limit": "{limit} PDF-கள் வந்துவிட்டன. இப்போது இணைக்கவும் அல்லது ரத்து செய்து மீண்டும் தொடங்கவும்.",
         "size_output": "{name} Telegram-இன் 50 MB அனுப்பும் வரம்பை மீறுகிறது. சிறிய கோப்புகளைப் பயன்படுத்தி மீண்டும் முயற்சிக்கவும்.",
         "kind_image": "ஒரு படம்",
         "kind_pdf": "ஒரு PDF",
@@ -228,6 +235,7 @@ class PageRangeError(ValueError):
 
 
 SESSIONS: dict[int, UserSession] = {}
+USER_LOCKS: dict[int, tuple[asyncio.Lock, int]] = {}
 HEALTH_SERVER: asyncio.AbstractServer | None = None
 
 
@@ -328,6 +336,39 @@ async def cleanup_expired_sessions(_context: ContextTypes.DEFAULT_TYPE):
         logging.info("Removed %d expired user session(s)", removed)
 
 
+@asynccontextmanager
+async def user_update_lock(user_id: int) -> AsyncGenerator[None, None]:
+    lock, references = USER_LOCKS.get(user_id, (asyncio.Lock(), 0))
+    USER_LOCKS[user_id] = (lock, references + 1)
+    acquired = False
+    try:
+        await lock.acquire()
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            lock.release()
+        current_lock, references = USER_LOCKS[user_id]
+        if references == 1:
+            USER_LOCKS.pop(user_id, None)
+        else:
+            USER_LOCKS[user_id] = (current_lock, references - 1)
+
+
+def serialize_user_updates(
+    handler: Callable[[Update, ContextTypes.DEFAULT_TYPE], Awaitable[None]],
+) -> Callable[[Update, ContextTypes.DEFAULT_TYPE], Awaitable[None]]:
+    @wraps(handler)
+    async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user = update.effective_user
+        if user is None:
+            return await handler(update, context)
+        async with user_update_lock(user.id):
+            return await handler(update, context)
+
+    return wrapped
+
+
 def safe_stem(name: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name.strip())
     if cleaned.lower().endswith(".pdf"):
@@ -419,13 +460,12 @@ def main_menu_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMark
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(t(context, "menu_images"), callback_data="menu:images"),
-            InlineKeyboardButton(t(context, "menu_merge"), callback_data="menu:merge"),
-            InlineKeyboardButton(t(context, "menu_split"), callback_data="menu:split"),
-            InlineKeyboardButton(t(context, "menu_compress"), callback_data="menu:compress"),
         ],
         [
-            InlineKeyboardButton(t(context, "menu_pdf_images"), callback_data="menu:pdf_images"),
-            InlineKeyboardButton(t(context, "menu_more"), callback_data="menu:more"),
+            InlineKeyboardButton(t(context, "menu_merge"), callback_data="menu:merge"),
+            InlineKeyboardButton(t(context, "menu_split"), callback_data="menu:split"),
+        ],
+        [
             InlineKeyboardButton(t(context, "menu_language"), callback_data="menu:language"),
         ],
     ])
@@ -457,9 +497,11 @@ def session_keyboard(
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if session.stage == "collect_images":
-        rows.append([
-            InlineKeyboardButton(t(context, "done_button"), callback_data="flow:images_done")
-        ])
+        if session.files:
+            rows.extend([
+                [InlineKeyboardButton(t(context, "create_pdf"), callback_data="flow:images_done")],
+                [InlineKeyboardButton(t(context, "remove_last"), callback_data="flow:remove_last")],
+            ])
     elif session.stage == "choose_image_output":
         rows.extend([
             [InlineKeyboardButton(t(context, "one_pdf"), callback_data="flow:image_single")],
@@ -467,7 +509,7 @@ def session_keyboard(
         ])
     elif session.stage == "image_name" or session.stage == "merge_name":
         rows.append([InlineKeyboardButton(t(context, "skip"), callback_data="flow:skip_name")])
-    elif session.stage == "collect_pdfs":
+    elif session.stage == "collect_pdfs" and len(session.files) >= 2:
         rows.append([
             InlineKeyboardButton(t(context, "merge_button"), callback_data="flow:merge")
         ])
@@ -537,25 +579,17 @@ async def show_status(
     status_chat_id = context.user_data.get(STATUS_CHAT_ID)
     if message_id is not None and status_chat_id == chat_id:
         try:
-            await context.bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=message_id,
-                text=text,
-                reply_markup=keyboard,
-            )
-            return
+            await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
         except BadRequest as error:
             message = str(error).lower()
-            if "message is not modified" in message:
-                return
             if not any(term in message for term in (
-                "message to edit not found",
-                "message can't be edited",
-                "message cannot be edited",
+                "message to delete not found",
+                "message can't be deleted",
+                "message cannot be deleted",
             )):
                 raise
-            context.user_data.pop(STATUS_MESSAGE_ID, None)
-            context.user_data.pop(STATUS_CHAT_ID, None)
+        context.user_data.pop(STATUS_MESSAGE_ID, None)
+        context.user_data.pop(STATUS_CHAT_ID, None)
     sent = await context.bot.send_message(
         chat_id=chat_id,
         text=text,
@@ -636,6 +670,14 @@ async def begin_action(
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if "lang" not in context.user_data:
+        await show_status(
+            update,
+            context,
+            t(context, "language_prompt"),
+            language_keyboard(context),
+        )
+        return
     if active_session(update.effective_user.id) is not None:
         await show_active_session(update, context)
     else:
@@ -1168,6 +1210,11 @@ async def handle_back(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if session is None:
         await show_home(update, context)
         return
+    if session.stage in {"collect_images", "collect_pdfs", "split_upload"}:
+        if not session.files:
+            SESSIONS.pop(update.effective_user.id, None)
+        await show_home(update, context)
+        return
     if session.stage in {"image_name", "choose_image_output"}:
         if session.stage == "image_name":
             session.stage = "choose_image_output"
@@ -1220,26 +1267,12 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_home(update, context)
         return
     if data == "nav:cancel":
-        await show_home(update, context)
+        await cancel_session(update, context)
         return
     if data.startswith("menu:"):
         action = data.split(":", 1)[1]
         if action == "language":
             await show_status(update, context, t(context, "language_prompt"), language_keyboard(context))
-        elif action == "more":
-            await show_status(
-                update,
-                context,
-                t(context, "more_later"),
-                InlineKeyboardMarkup(nav_keyboard(context)),
-            )
-        elif action in {"compress", "pdf_images"}:
-            await show_status(
-                update,
-                context,
-                t(context, "feature_later"),
-                InlineKeyboardMarkup(nav_keyboard(context)),
-            )
         elif action in {"images", "merge", "split"}:
             await begin_action(update, context, action)
         return
@@ -1255,6 +1288,20 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_back(update, context)
     elif data == "flow:images_done":
         await image_done(update, context)
+    elif data == "flow:remove_last":
+        session = active_session(update.effective_user.id)
+        if session is None or session.action != "images" or session.stage != "collect_images":
+            await show_status(update, context, t(context, "no_session"), main_menu_keyboard(context))
+        elif not session.files:
+            await show_status(
+                update,
+                context,
+                t(context, "image_empty"),
+                session_keyboard(context, session),
+            )
+        else:
+            session.files.pop()
+            await show_session(update, context, session)
     elif data in {"flow:image_single", "flow:image_separate"}:
         session = active_session(update.effective_user.id)
         if session is None or session.action != "images":
@@ -1331,7 +1378,8 @@ async def pdf_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def application_error(update: object, context: ContextTypes.DEFAULT_TYPE):
-    logging.exception("Unhandled bot update", exc_info=context.error)
+    error_name = type(context.error).__name__ if context.error is not None else "UnknownError"
+    logging.error("Unhandled bot update (%s)", error_name)
 
 
 def main():
@@ -1341,6 +1389,7 @@ def main():
     app = (
         ApplicationBuilder()
         .token(token)
+        .concurrent_updates(16)
         .post_init(start_health_server)
         .post_shutdown(stop_health_server)
         .persistence(PicklePersistence("pdf_bot.pkl"))
@@ -1357,15 +1406,21 @@ def main():
         first=SESSION_CLEANUP_INTERVAL_SECONDS,
         name="expire-user-files",
     )
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("lang", language_command))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("status", status_command))
-    app.add_handler(CommandHandler("clear", clear_command))
-    app.add_handler(CommandHandler("pdf", pdf_command))
-    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, handle_media))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message))
-    app.add_handler(CallbackQueryHandler(buttons))
+    app.add_handler(CommandHandler("start", serialize_user_updates(start)))
+    app.add_handler(CommandHandler("lang", serialize_user_updates(language_command)))
+    app.add_handler(CommandHandler("help", serialize_user_updates(help_command)))
+    app.add_handler(CommandHandler("status", serialize_user_updates(status_command)))
+    app.add_handler(CommandHandler("clear", serialize_user_updates(clear_command)))
+    app.add_handler(CommandHandler("pdf", serialize_user_updates(pdf_command)))
+    app.add_handler(MessageHandler(
+        filters.PHOTO | filters.Document.ALL,
+        serialize_user_updates(handle_media),
+    ))
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND,
+        serialize_user_updates(text_message),
+    ))
+    app.add_handler(CallbackQueryHandler(serialize_user_updates(buttons)))
     app.add_error_handler(application_error)
     app.run_polling()
 
