@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
@@ -124,6 +124,48 @@ class PdfOperationsTests(unittest.TestCase):
         with self.assertRaises(pdf_bot.PdfInputError) as raised:
             pdf_bot.open_pdf(output.getvalue())
         self.assertEqual(raised.exception.reason, "encrypted")
+
+
+class SelfPingTests(unittest.IsolatedAsyncioTestCase):
+    def test_self_ping_sends_a_head_request(self):
+        with patch("pdf_bot.urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value = SimpleNamespace(status=200)
+
+            status = pdf_bot.send_self_ping("https://example.onrender.com/health")
+
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "https://example.onrender.com/health")
+        self.assertEqual(request.get_method(), "HEAD")
+        self.assertEqual(status, 200)
+
+    async def test_self_ping_runs_the_request_off_the_event_loop(self):
+        with (
+            patch("pdf_bot.os.getenv", return_value="https://example.onrender.com/"),
+            patch.object(pdf_bot.asyncio, "to_thread", new_callable=AsyncMock) as to_thread,
+        ):
+            to_thread.return_value = 200
+
+            await pdf_bot.self_ping(SimpleNamespace())
+
+        to_thread.assert_awaited_once_with(
+            pdf_bot.send_self_ping,
+            "https://example.onrender.com/health",
+        )
+
+    async def test_self_ping_logs_request_errors_without_raising(self):
+        with (
+            patch("pdf_bot.os.getenv", return_value="https://example.onrender.com"),
+            patch.object(
+                pdf_bot.asyncio,
+                "to_thread",
+                new_callable=AsyncMock,
+                side_effect=TimeoutError,
+            ),
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            await pdf_bot.self_ping(SimpleNamespace())
+
+        self.assertIn("Self-ping failed (TimeoutError)", logs.output[0])
 
 
 class SessionTests(unittest.TestCase):

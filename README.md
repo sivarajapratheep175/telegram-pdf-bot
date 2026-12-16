@@ -32,4 +32,4 @@ No separate software such as Tesseract is needed for Phase 1. OCR will be covere
 
 ## Render
 
-`render.yaml` configures a Web Service. The bot runs Telegram polling and a small health endpoint on `0.0.0.0:$PORT` (`/health`). Set `PDF_BOT_TOKEN` in the Render environment; do not commit `.env`.
+`render.yaml` configures a Web Service. The bot runs Telegram polling and a small health endpoint on `0.0.0.0:$PORT` (`/health`). It self-pings this endpoint with a lightweight HEAD request every 10 minutes using Render's `RENDER_EXTERNAL_URL`. Set `PDF_BOT_TOKEN` in the Render environment; do not commit `.env`.

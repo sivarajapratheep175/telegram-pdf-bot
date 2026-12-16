@@ -6,9 +6,12 @@ import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import wraps
+from http.client import HTTPException
 from io import BytesIO
 from time import time
 from typing import AsyncGenerator, Awaitable, Callable
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 import img2pdf
 from dotenv import load_dotenv
@@ -33,6 +36,8 @@ MAX_OUTPUT_BYTES = 50 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
 SESSION_RETENTION_SECONDS = 30 * 60
 SESSION_CLEANUP_INTERVAL_SECONDS = 60
+SELF_PING_INTERVAL_SECONDS = 10 * 60
+SELF_PING_TIMEOUT_SECONDS = 10
 STATUS_MESSAGE_ID = "status_message_id"
 STATUS_CHAT_ID = "status_chat_id"
 
@@ -301,6 +306,27 @@ async def stop_health_server(_application: Application):
         server.close()
         await server.wait_closed()
         logging.info("Health server stopped")
+
+
+def send_self_ping(url: str) -> int:
+    request = Request(url, method="HEAD")
+    with urlopen(request, timeout=SELF_PING_TIMEOUT_SECONDS) as response:
+        return response.status
+
+
+async def self_ping(_context: ContextTypes.DEFAULT_TYPE):
+    base_url = os.getenv("RENDER_EXTERNAL_URL")
+    if not base_url:
+        logging.warning("Self-ping skipped: RENDER_EXTERNAL_URL is not set")
+        return
+
+    url = f"{base_url.rstrip('/')}/health"
+    try:
+        status = await asyncio.to_thread(send_self_ping, url)
+        if status != 200:
+            logging.warning("Self-ping returned HTTP %d", status)
+    except (HTTPException, OSError, URLError, ValueError) as error:
+        logging.warning("Self-ping failed (%s)", type(error).__name__)
 
 
 def t(context: ContextTypes.DEFAULT_TYPE, key: str, **values: object) -> str:
@@ -1405,6 +1431,12 @@ def main():
         interval=SESSION_CLEANUP_INTERVAL_SECONDS,
         first=SESSION_CLEANUP_INTERVAL_SECONDS,
         name="expire-user-files",
+    )
+    app.job_queue.run_repeating(
+        self_ping,
+        interval=SELF_PING_INTERVAL_SECONDS,
+        first=SELF_PING_INTERVAL_SECONDS,
+        name="self-ping",
     )
     app.add_handler(CommandHandler("start", serialize_user_updates(start)))
     app.add_handler(CommandHandler("lang", serialize_user_updates(language_command)))
