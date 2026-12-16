@@ -1,33 +1,35 @@
 # Telegram PDF Bot
 
-Send Telegram photos or image documents and the bot combines them into one PDF.
+The bot supports English and Tamil. Phase 1 includes Images to PDF, PDF Merge, and PDF Split. Other menu entries are marked as coming in later phases.
 
-## Setup
+## Windows setup
 
-1. Create a Telegram bot with [BotFather](https://t.me/BotFather) and copy its token.
-2. Put the token in `.env`:
-
-   ```text
-   PDF_BOT_TOKEN=your_token_here
-   ```
-
-3. Install dependencies and run:
+1. Create a Telegram bot with [BotFather](https://t.me/BotFather).
+2. Set `PDF_BOT_TOKEN=your_token_here` in `.env` beside `pdf_bot.py`.
+3. In PowerShell, install and test:
 
    ```powershell
    py -m pip install -r requirements.txt
+   py -m unittest -v
    py pdf_bot.py
    ```
 
-## Deploy on Render
+No separate software such as Tesseract is needed for Phase 1. OCR will be covered in Phase 3.
 
-The bot runs Telegram long polling alongside a small HTTP health endpoint for Render. The included `render.yaml` configures a **Web Service** that listens on Render's `PORT` and responds to health checks at `/health`. Create a Blueprint from this repository and set `PDF_BOT_TOKEN` in the service's Render environment before deploying. Do not commit the `.env` file.
+## Phase 1 workflows
 
-## Commands
+- **Images to PDF:** Send up to 30 images, tap Done, choose one PDF or separate PDFs, then provide a name or Skip.
+- **Merge:** Send 2–10 PDFs. The bot displays their arrival order; tap Merge, then provide a name or Skip.
+- **Split:** Send a PDF, choose All pages or a range such as `1-3,5`.
+- If a PDF is sent without selecting a tool, the bot asks whether to Split or add it to a Merge.
 
-- `/start` or `/lang` - choose English or Tamil
-- `/help` - show commands
-- `/status` - show the pending image count
-- `/pdf` - create the PDF
-- `/clear` - clear pending images
+## Limits and privacy
 
-The maximum is 30 images per PDF and 20 MB per image. Pending images are kept only in memory and automatically deleted seven days after each upload. They are also cleared if the bot restarts. `/clear` removes them immediately. This applies to the bot's pending copies; PDFs already delivered to Telegram chats remain subject to Telegram's chat retention and deletion controls.
+- Maximum 20 MB per input file; maximum 50 MB per output PDF.
+- A task can hold up to 100 MB total in memory.
+- Each user's files are stored separately in process memory, never written to disk, and deleted after the task finishes, when cancelled, after 30 minutes of inactivity, or when the bot restarts.
+- PDFs already sent to a Telegram chat remain subject to Telegram's chat retention and deletion controls.
+
+## Render
+
+`render.yaml` configures a Web Service. The bot runs Telegram polling and a small health endpoint on `0.0.0.0:$PORT` (`/health`). Set `PDF_BOT_TOKEN` in the Render environment; do not commit `.env`.

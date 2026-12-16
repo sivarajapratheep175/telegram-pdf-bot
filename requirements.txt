@@ -2,3 +2,4 @@ python-telegram-bot[job-queue]>=22,<23
 python-dotenv>=1.0,<2
 Pillow>=10,<12
 img2pdf>=0.6,<1
+pypdf>=5,<7
