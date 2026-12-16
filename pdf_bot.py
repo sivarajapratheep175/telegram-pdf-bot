@@ -1,4 +1,5 @@
 """Telegram bot that combines images into one PDF."""
+import asyncio
 import logging
 import os
 from io import BytesIO
@@ -9,8 +10,9 @@ from dotenv import load_dotenv
 from PIL import Image, ImageOps
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import TelegramError
-from telegram.ext import (ApplicationBuilder, CallbackQueryHandler, CommandHandler,
-                          ContextTypes, MessageHandler, PicklePersistence, filters)
+from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler,
+                          CommandHandler, ContextTypes, MessageHandler,
+                          PicklePersistence, filters)
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -78,6 +80,71 @@ TEXTS = {
 }
 # Images stay in memory only. A bot restart or process exit clears pending images.
 PENDING: dict[int, list[tuple[float, bytes]]] = {}
+HEALTH_SERVER: asyncio.AbstractServer | None = None
+
+
+async def handle_health_request(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+):
+    status = "404 Not Found"
+    body = b"Not found\n"
+    method = ""
+    try:
+        request_line = await asyncio.wait_for(reader.readline(), timeout=5)
+        parts = request_line.decode("ascii", "replace").split()
+        if len(parts) != 3:
+            status, body = "400 Bad Request", b"Bad request\n"
+        else:
+            method, path, _ = parts
+            if method not in {"GET", "HEAD"}:
+                status, body = "405 Method Not Allowed", b"Method not allowed\n"
+            elif path in {"/", "/health"}:
+                status, body = "200 OK", b"OK\n"
+    except asyncio.TimeoutError:
+        status, body = "408 Request Timeout", b"Request timeout\n"
+
+    response_body = b"" if method == "HEAD" and status == "200 OK" else body
+    response = (
+        f"HTTP/1.1 {status}\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii") + response_body
+    try:
+        writer.write(response)
+        await writer.drain()
+    except ConnectionError:
+        pass
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except ConnectionError:
+            pass
+
+
+async def start_health_server(_application: Application):
+    global HEALTH_SERVER
+    port = int(os.environ.get("PORT", "10000"))
+    if not 1 <= port <= 65535:
+        raise ValueError("PORT must be between 1 and 65535")
+    HEALTH_SERVER = await asyncio.start_server(
+        handle_health_request,
+        host="0.0.0.0",
+        port=port,
+    )
+    logging.info("Health server listening on 0.0.0.0:%d", port)
+
+
+async def stop_health_server(_application: Application):
+    global HEALTH_SERVER
+    server = HEALTH_SERVER
+    HEALTH_SERVER = None
+    if server is not None:
+        server.close()
+        await server.wait_closed()
+        logging.info("Health server stopped")
 
 
 def t(context, key, **kw):
@@ -248,6 +315,8 @@ def main():
     app = (
         ApplicationBuilder()
         .token(token)
+        .post_init(start_health_server)
+        .post_shutdown(stop_health_server)
         .persistence(PicklePersistence("pdf_bot.pkl"))
         .build()
     )

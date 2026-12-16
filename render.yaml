@@ -1,9 +1,10 @@
 services:
-  - type: worker
+  - type: web
     name: telegram-pdf-bot
     runtime: python
     buildCommand: pip install -r requirements.txt
     startCommand: python pdf_bot.py
+    healthCheckPath: /health
     envVars:
       - key: PDF_BOT_TOKEN
         sync: false

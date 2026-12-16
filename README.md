@@ -20,7 +20,7 @@ Send Telegram photos or image documents and the bot combines them into one PDF.
 
 ## Deploy on Render
 
-This bot uses Telegram long polling and does not serve HTTP requests. Deploy it as a **Background Worker**, not a Web Service. The included `render.yaml` sets the worker build and start commands. Create a Blueprint from this repository and set `PDF_BOT_TOKEN` in the worker's Render environment before deploying. Do not commit the `.env` file.
+The bot runs Telegram long polling alongside a small HTTP health endpoint for Render. The included `render.yaml` configures a **Web Service** that listens on Render's `PORT` and responds to health checks at `/health`. Create a Blueprint from this repository and set `PDF_BOT_TOKEN` in the service's Render environment before deploying. Do not commit the `.env` file.
 
 ## Commands
 
